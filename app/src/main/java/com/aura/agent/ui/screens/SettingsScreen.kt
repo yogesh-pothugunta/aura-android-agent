@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -23,6 +25,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,9 +37,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.aura.agent.AuraApplication
 import com.aura.agent.model.AuraSettings
 import com.aura.agent.ui.components.EmeraldGlassCard
 import com.aura.agent.ui.theme.AuraColors
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
@@ -43,6 +52,10 @@ fun SettingsScreen(
     onRequestMicPermission: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var testStatus by remember { mutableStateOf<String?>(null) }
+    var testing by remember { mutableStateOf(false) }
+
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = AuraColors.JadeBright,
         unfocusedBorderColor = AuraColors.GoldRim,
@@ -74,7 +87,6 @@ fun SettingsScreen(
             }
         }
 
-        // Permissions Checklist
         item {
             EmeraldGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -98,13 +110,12 @@ fun SettingsScreen(
             }
         }
 
-        // Free API Keys (Direct on-phone)
         item {
             EmeraldGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("Free AI Brain (On-Phone)", style = MaterialTheme.typography.titleMedium, color = AuraColors.TextPrimary)
+                    Text("Free AI Brain (Auto-Detect)", style = MaterialTheme.typography.titleMedium, color = AuraColors.TextPrimary)
                     Text(
-                        "Paste your free Google AI Studio key. Optional Groq/OpenRouter fallback auto-triggers if rate limited.",
+                        "OpenRouter keys (sk-or-…) & Groq keys (gsk_…) are now auto-detected automatically! Gemini 2.5 Flash runs with thinkingBudget=0 for 5x faster speed.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = AuraColors.TextMuted
                     )
@@ -112,7 +123,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.geminiApiKey,
                         onValueChange = { k -> onUpdateSettings { it.copy(geminiApiKey = k) } },
-                        label = { Text("Gemini API Key (Free)") },
+                        label = { Text("Gemini API Key (AI Studio)") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         colors = fieldColors,
@@ -131,25 +142,63 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.fallbackApiKey,
                         onValueChange = { k -> onUpdateSettings { it.copy(fallbackApiKey = k) } },
-                        label = { Text("Fallback API Key (Groq / OpenRouter, optional)") },
+                        label = { Text("Fallback Key (OpenRouter sk-or-… or Groq gsk_…)") },
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
                     )
+
+                    OutlinedTextField(
+                        value = settings.fallbackModel,
+                        onValueChange = { m -> onUpdateSettings { it.copy(fallbackModel = m) } },
+                        label = { Text("Fallback Model (optional)") },
+                        singleLine = true,
+                        colors = fieldColors,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Button(
+                        onClick = {
+                            testing = true
+                            testStatus = "Testing connection…"
+                            val engine = (context.applicationContext as AuraApplication).agentEngine
+                            scope.launch {
+                                val res = engine.testApiKeys(settings)
+                                testStatus = if (res.isSuccess) "✓ ${res.getOrThrow()}" else "✗ ${res.exceptionOrNull()?.message}"
+                                testing = false
+                            }
+                        },
+                        enabled = !testing,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AuraColors.JadePrimary,
+                            contentColor = Color(0xFF03120D)
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (testing) "Testing…" else "Test API Connection")
+                    }
+
+                    testStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (status.startsWith("✓")) AuraColors.JadeBright else AuraColors.DangerRose
+                        )
+                    }
                 }
             }
         }
 
-        // Toggles
         item {
             EmeraldGlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 22.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Controls & Safety", style = MaterialTheme.typography.titleMedium, color = AuraColors.TextPrimary)
 
                     ToggleRow(
-                        title = "Floating Aura Orb",
-                        subtitle = "Show draggable overlay pill across apps",
+                        title = "Dynamic Floating Capsule",
+                        subtitle = "Animated jade-gold pill across all apps",
                         checked = settings.showFloatingOrb,
                         onCheckedChange = { checked ->
                             onUpdateSettings { it.copy(showFloatingOrb = checked) }

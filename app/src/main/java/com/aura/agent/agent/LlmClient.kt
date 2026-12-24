@@ -17,12 +17,48 @@ import java.util.concurrent.TimeUnit
 class LlmClient {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    /**
+     * Quick connection test triggered from Settings so the user immediately sees
+     * whether their Gemini / OpenRouter / Groq key works.
+     */
+    suspend fun testConnection(settings: AuraSettings): Result<String> = withContext(Dispatchers.IO) {
+        val gKey = settings.geminiApiKey.trim()
+        val fKey = settings.fallbackApiKey.trim()
+
+        if (gKey.isNotBlank()) {
+            val res = callGeminiRaw(
+                apiKey = gKey,
+                model = settings.geminiModel.trim().ifBlank { "gemini-2.5-flash" },
+                systemPrompt = "Reply with JSON: {\"ok\":true}",
+                userPrompt = "Ping",
+                screenshotBase64 = null
+            )
+            if (res.isSuccess) return@withContext Result.success("Gemini connected OK (${settings.geminiModel})")
+            if (fKey.isBlank()) return@withContext Result.failure(res.exceptionOrNull() ?: Exception("Gemini test failed"))
+        }
+
+        if (fKey.isNotBlank()) {
+            val (baseUrl, model) = resolveOpenAiCompatibleEndpoint(fKey, settings)
+            val res = callOpenAiCompatibleRaw(
+                baseUrl = baseUrl,
+                apiKey = fKey,
+                model = model,
+                systemPrompt = "Reply with JSON: {\"ok\":true}",
+                userPrompt = "Ping"
+            )
+            if (res.isSuccess) return@withContext Result.success("Fallback connected OK ($model)")
+            return@withContext Result.failure(res.exceptionOrNull() ?: Exception("Fallback test failed"))
+        }
+
+        Result.failure(IllegalStateException("Enter at least one API key first."))
+    }
 
     suspend fun decideNextAction(
         goal: String,
@@ -30,87 +66,161 @@ class LlmClient {
         screen: ParsedScreen,
         history: List<String>,
         memoryScratchpad: String,
+        recoveryHint: String?,
+        screenshotBase64: String?,
         settings: AuraSettings
     ): Result<AgentAction> = withContext(Dispatchers.IO) {
         val systemPrompt = buildSystemPrompt(mode)
-        val userPrompt = buildUserPrompt(goal, screen, history, memoryScratchpad)
+        val userPrompt = buildUserPrompt(goal, screen, history, memoryScratchpad, recoveryHint)
 
-        // 1. Primary: Google Gemini Free API
-        if (settings.geminiApiKey.isNotBlank()) {
-            val geminiRes = callGemini(settings.geminiApiKey.trim(), settings.geminiModel.trim(), systemPrompt, userPrompt)
-            if (geminiRes.isSuccess) return@withContext geminiRes
-            // If Gemini fails (e.g. 429 rate limit) and fallback key exists, seamlessly fall through!
-            if (settings.fallbackApiKey.isBlank()) return@withContext geminiRes
+        val gKey = settings.geminiApiKey.trim()
+        val fKey = settings.fallbackApiKey.trim()
+        val errors = mutableListOf<String>()
+
+        // 1. Primary: Google Gemini Flash (with thinkingBudget=0 for ~5x faster response!)
+        if (gKey.isNotBlank()) {
+            val modelCandidates = listOf(
+                settings.geminiModel.trim().ifBlank { "gemini-2.5-flash" },
+                "gemini-2.0-flash"
+            ).distinct()
+
+            for (model in modelCandidates) {
+                val res = callGeminiRaw(gKey, model, systemPrompt, userPrompt, screenshotBase64)
+                if (res.isSuccess) {
+                    val parsed = runCatching { parseActionJson(res.getOrThrow()) }
+                    if (parsed.isSuccess) return@withContext parsed
+                    errors.add("Gemini parse error: ${parsed.exceptionOrNull()?.message}")
+                } else {
+                    errors.add("Gemini($model): ${res.exceptionOrNull()?.message}")
+                }
+            }
         }
 
-        // 2. Fallback: OpenAI-compatible free API (Groq / OpenRouter)
-        if (settings.fallbackApiKey.isNotBlank()) {
-            return@withContext callOpenAiCompatible(
-                baseUrl = settings.fallbackBaseUrl.trimEnd('/'),
-                apiKey = settings.fallbackApiKey.trim(),
-                model = settings.fallbackModel.trim(),
-                systemPrompt = systemPrompt,
-                userPrompt = userPrompt
-            )
+        // 2. Fallback: OpenRouter / Groq (auto-detected from API key prefix!)
+        if (fKey.isNotBlank()) {
+            val (baseUrl, model) = resolveOpenAiCompatibleEndpoint(fKey, settings)
+            val res = callOpenAiCompatibleRaw(baseUrl, fKey, model, systemPrompt, userPrompt)
+            if (res.isSuccess) {
+                val parsed = runCatching { parseActionJson(res.getOrThrow()) }
+                if (parsed.isSuccess) return@withContext parsed
+                errors.add("Fallback parse error: ${parsed.exceptionOrNull()?.message}")
+            } else {
+                errors.add("Fallback($model): ${res.exceptionOrNull()?.message}")
+            }
         }
 
-        Result.failure(
-            IllegalStateException("Add your free Gemini API key (or Groq fallback key) in Settings first.")
-        )
+        val message = if (errors.isEmpty()) {
+            "Add your free Gemini or OpenRouter API key in Setup tab."
+        } else {
+            errors.joinToString(" | ").take(260)
+        }
+        Result.failure(IllegalStateException(message))
+    }
+
+    /**
+     * Automatically fixes the #1 user mistake: pasting an OpenRouter key (sk-or-...)
+     * while the default URL was pointing at Groq (api.groq.com).
+     */
+    private fun resolveOpenAiCompatibleEndpoint(apiKey: String, settings: AuraSettings): Pair<String, String> {
+        val customUrl = settings.fallbackBaseUrl.trim().trimEnd('/')
+        val customModel = settings.fallbackModel.trim()
+
+        return when {
+            apiKey.startsWith("sk-or-") -> {
+                val url = if (customUrl.contains("openrouter", ignoreCase = true)) customUrl else "https://openrouter.ai/api/v1"
+                val model = if (customModel.contains("/") && !customModel.contains("llama-3.3-70b-versatile")) {
+                    customModel
+                } else {
+                    "meta-llama/llama-3.3-70b-instruct:free"
+                }
+                url to model
+            }
+            apiKey.startsWith("gsk_") -> {
+                val url = if (customUrl.contains("groq", ignoreCase = true)) customUrl else "https://api.groq.com/openai/v1"
+                val model = customModel.ifBlank { "llama-3.3-70b-versatile" }
+                url to model
+            }
+            else -> {
+                val url = customUrl.ifBlank { "https://openrouter.ai/api/v1" }
+                val model = customModel.ifBlank { "meta-llama/llama-3.3-70b-instruct:free" }
+                url to model
+            }
+        }
     }
 
     private fun buildSystemPrompt(mode: AgentMode): String = """
-        You are Aura, a precision Android OS-level AI agent.
-        Mode: ${mode.name} (${if (mode == AgentMode.GUIDE) "GUIDE the user visually with highlight without tapping final actions" else "EXECUTE actions step-by-step on the user's behalf"}).
+        You are Aura, a fast, accurate Android OS AI Agent.
+        Mode: ${mode.name} (${if (mode == AgentMode.GUIDE) "Show user where to tap with highlight" else "Execute actions directly"}).
 
-        Respond with ONLY ONE valid JSON object (no markdown fences, no extra prose).
-        Allowed actions:
-        - {"type":"open_app","packageName":"Swiggy or package id","reason":"Opening Swiggy"}
-        - {"type":"tap","nodeId":12,"reason":"Tap Search bar"}
-        - {"type":"type_text","nodeId":12,"text":"Biryani","reason":"Type search query"}
-        - {"type":"scroll","direction":"down","reason":"Compare more restaurants"}
-        - {"type":"highlight","nodeId":12,"reason":"Tap here to enable Dark Mode"}
-        - {"type":"back","reason":"Close popup or go back"}
-        - {"type":"home","reason":"Return to home screen"}
-        - {"type":"handoff_to_user","reason":"Reached payment/checkout screen — please complete payment safely."}
-        - {"type":"ask_user","reason":"Do you prefer Full plate or Single plate?"}
-        - {"type":"done","reason":"Completed the requested task."}
+        Output ONLY a single JSON object. No markdown, no prose.
+        Actions:
+        - {"type":"open_app","packageName":"youtube|swiggy|zomato|whatsapp|chrome|settings|maps|spotify","reason":"Opening app"}
+        - {"type":"tap","nodeId":12,"reason":"Tap Play/Search/Button"}
+        - {"type":"type_text","nodeId":12,"text":"query","submit":true,"reason":"Search query"}
+        - {"type":"scroll","direction":"down","reason":"Find more items"}
+        - {"type":"highlight","nodeId":12,"reason":"Tap here"}
+        - {"type":"back","reason":"Close popup / go back"}
+        - {"type":"home","reason":"Go home"}
+        - {"type":"handoff_to_user","reason":"Reached payment/checkout — please pay yourself."}
+        - {"type":"done","reason":"Task complete!"}
 
-        Optional field: "memoryUpdate" (short string) to remember ratings/prices/items while scrolling (e.g. "Best so far: Spice Hub 4.6★").
+        Optional: "memoryUpdate":"short note" (e.g. best rating seen while scrolling).
 
-        CRITICAL SAFETY RULES:
-        1. NEVER tap Pay, Place Order, Checkout confirmation, UPI PIN, Send Money, or irreversible Delete buttons. Always return "handoff_to_user".
-        2. Dismiss harmless popups (Skip, Later, Close, Not Now) automatically.
-        3. In GUIDE mode, prefer "highlight" on the target element once it is visible.
-        4. If an app is not open yet, use "open_app" first.
+        RULES:
+        1. If the user wants to search inside YouTube, Swiggy, Amazon, Maps, etc., tap Search first, then use "type_text" with "submit":true so it presses Search automatically.
+        2. After search results appear, ALWAYS tap the matching result/video/product to actually play or open it — do NOT stop after only opening the app.
+        3. Dismiss Skip/Later/Allow/Close popups immediately.
+        4. NEVER tap Pay, Place Order, UPI PIN, Send Money, or Delete Account — always return "handoff_to_user".
+        5. In GUIDE mode, return "highlight" once the target button is visible.
     """.trimIndent()
 
     private fun buildUserPrompt(
         goal: String,
         screen: ParsedScreen,
         history: List<String>,
-        memory: String
+        memory: String,
+        recoveryHint: String?
     ): String {
-        val recentHistory = if (history.isEmpty()) "None" else history.takeLast(6).joinToString("\n")
+        val recent = if (history.isEmpty()) "None" else history.takeLast(5).joinToString(" | ")
+        val hintLine = if (!recoveryHint.isNullOrBlank()) "\nRECOVERY: $recoveryHint" else ""
         return """
-            USER GOAL: $goal
-            CURRENT APP: ${screen.packageName.ifBlank { "unknown" }}
-            MEMORY SCRATCHPAD: ${memory.ifBlank { "empty" }}
-            RECENT STEPS:
-            $recentHistory
-
-            UI TREE JSON (id, t=text, d=desc, v=viewId, c=class, xy=center, f=flags[K=click,E=edit,S=scroll,P=pass]):
-            ${screen.compactJson}
+            GOAL: $goal
+            APP: ${screen.packageName.ifBlank { "unknown" }}
+            MEM: ${memory.ifBlank { "-" }}
+            HIST: $recent$hintLine
+            UI: ${screen.compactJson}
         """.trimIndent()
     }
 
-    private fun callGemini(
+    private fun callGeminiRaw(
         apiKey: String,
         model: String,
         systemPrompt: String,
-        userPrompt: String
-    ): Result<AgentAction> = runCatching {
+        userPrompt: String,
+        screenshotBase64: String?
+    ): Result<String> = runCatching {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+
+        val parts = JSONArray().apply {
+            put(JSONObject().put("text", userPrompt))
+            if (!screenshotBase64.isNullOrBlank()) {
+                put(JSONObject().put("inline_data", JSONObject().apply {
+                    put("mime_type", "image/jpeg")
+                    put("data", screenshotBase64)
+                }))
+            }
+        }
+
+        val genConfig = JSONObject().apply {
+            put("temperature", 0.1)
+            put("maxOutputTokens", 180)
+            put("responseMimeType", "application/json")
+            // Disable slow chain-of-thought on 2.5-flash so actions fire in ~0.8s instead of ~6s!
+            if (model.contains("2.5")) {
+                put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+            }
+        }
+
         val bodyJson = JSONObject().apply {
             put("systemInstruction", JSONObject().apply {
                 put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
@@ -118,13 +228,10 @@ class LlmClient {
             put("contents", JSONArray().put(
                 JSONObject().apply {
                     put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+                    put("parts", parts)
                 }
             ))
-            put("generationConfig", JSONObject().apply {
-                put("temperature", 0.15)
-                put("responseMimeType", "application/json")
-            })
+            put("generationConfig", genConfig)
         }
 
         val request = Request.Builder()
@@ -135,54 +242,56 @@ class LlmClient {
         client.newCall(request).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Gemini HTTP ${resp.code}: ${raw.take(180)}")
+                throw IllegalStateException("HTTP ${resp.code}: ${raw.take(140)}")
             }
-            val root = JSONObject(raw)
-            val text = root
+            JSONObject(raw)
                 .getJSONArray("candidates")
                 .getJSONObject(0)
                 .getJSONObject("content")
                 .getJSONArray("parts")
                 .getJSONObject(0)
                 .getString("text")
-            parseActionJson(text)
         }
     }
 
-    private fun callOpenAiCompatible(
+    private fun callOpenAiCompatibleRaw(
         baseUrl: String,
         apiKey: String,
         model: String,
         systemPrompt: String,
         userPrompt: String
-    ): Result<AgentAction> = runCatching {
+    ): Result<String> = runCatching {
         val url = "$baseUrl/chat/completions"
         val bodyJson = JSONObject().apply {
             put("model", model)
-            put("temperature", 0.15)
+            put("temperature", 0.1)
+            put("max_tokens", 180)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
                 put(JSONObject().put("role", "user").put("content", userPrompt))
             })
         }
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer $apiKey")
             .post(bodyJson.toString().toRequestBody(jsonMedia))
-            .build()
 
-        client.newCall(request).execute().use { resp ->
+        if (baseUrl.contains("openrouter", ignoreCase = true)) {
+            requestBuilder.addHeader("HTTP-Referer", "https://github.com/yogesh-pothugunta/aura-android-agent")
+            requestBuilder.addHeader("X-Title", "Aura Android AI Agent")
+        }
+
+        client.newCall(requestBuilder.build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Fallback HTTP ${resp.code}: ${raw.take(180)}")
+                throw IllegalStateException("HTTP ${resp.code}: ${raw.take(140)}")
             }
-            val text = JSONObject(raw)
+            JSONObject(raw)
                 .getJSONArray("choices")
                 .getJSONObject(0)
                 .getJSONObject("message")
                 .getString("content")
-            parseActionJson(text)
         }
     }
 
@@ -205,7 +314,8 @@ class LlmClient {
             direction = obj.optString("direction").takeIf { it.isNotBlank() },
             packageName = obj.optString("packageName").takeIf { it.isNotBlank() },
             reason = obj.optString("reason").takeIf { it.isNotBlank() },
-            memoryUpdate = obj.optString("memoryUpdate").takeIf { it.isNotBlank() }
+            memoryUpdate = obj.optString("memoryUpdate").takeIf { it.isNotBlank() },
+            submit = obj.optBoolean("submit", false)
         )
     }
 }

@@ -1,10 +1,12 @@
 package com.aura.agent.service
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
@@ -19,16 +21,21 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.LinearInterpolator
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.aura.agent.model.AgentMode
 import com.aura.agent.model.OrbVisualState
 import com.aura.agent.model.UiNodeInfo
+import kotlin.math.sin
 
 /**
- * Draws Aura's Obsidian Emerald floating puck, Guide Mode spotlight cutout,
- * Act Mode tap ripple, and X-Ray UI-tree bounding boxes directly via TYPE_ACCESSIBILITY_OVERLAY
- * (no separate SYSTEM_ALERT_WINDOW permission needed!).
+ * Flagship Obsidian Emerald Dynamic-Island Floating Capsule:
+ * - Animated 60fps molten jade & champagne-gold living orb
+ * - Subtle glowing emerald-gold border rim
+ * - Sleek status text + compact step badge + crisp close icon (no ugly blocky STOP box!)
+ * - Full-screen emerald Guide Mode spotlight & Act Mode shockwave tap ripple
  */
 class AuraOverlayController(
     private val context: Context,
@@ -39,17 +46,16 @@ class AuraOverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var guideCanvasView: GuideOverlayView? = null
-    private var floatingPillView: LinearLayout? = null
+    private var capsuleView: FrameLayout? = null
     private var statusTextView: TextView? = null
-    private var orbView: MiniOrbDotView? = null
-    private var pillParams: WindowManager.LayoutParams? = null
+    private var stepBadgeView: TextView? = null
+    private var orbView: LivingJadeOrbView? = null
     private var isAdded = false
 
     fun show() {
         mainHandler.post {
             if (isAdded) return@post
             try {
-                // Full-screen non-touchable canvas for Guide Mode highlights, ripple, & X-Ray boxes
                 val canvasView = GuideOverlayView(context)
                 val canvasParams = WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
@@ -63,8 +69,7 @@ class AuraOverlayController(
                 windowManager.addView(canvasView, canvasParams)
                 guideCanvasView = canvasView
 
-                // Draggable Obsidian Emerald Floating Pill
-                val pill = buildFloatingPill()
+                val capsule = buildDynamicIslandCapsule()
                 val pParams = WindowManager.LayoutParams(
                     WindowManager.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.WRAP_CONTENT,
@@ -72,81 +77,85 @@ class AuraOverlayController(
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                     PixelFormat.TRANSLUCENT
                 ).apply {
-                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                    y = dp(44)
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(42)
                 }
-                attachDragBehavior(pill, pParams)
-                windowManager.addView(pill, pParams)
-                floatingPillView = pill
-                pillParams = pParams
+                attachDragBehavior(capsule, pParams)
+                windowManager.addView(capsule, pParams)
+                capsuleView = capsule
                 isAdded = true
-            } catch (_: Exception) {
-                // Guard against window token edge cases
-            }
+            } catch (_: Exception) { }
         }
     }
 
     fun hide() {
         mainHandler.post {
             if (!isAdded) return@post
+            orbView?.stopAnim()
+            guideCanvasView?.stopAnim()
             runCatching { guideCanvasView?.let { windowManager.removeView(it) } }
-            runCatching { floatingPillView?.let { windowManager.removeView(it) } }
+            runCatching { capsuleView?.let { windowManager.removeView(it) } }
             guideCanvasView = null
-            floatingPillView = null
+            capsuleView = null
             isAdded = false
         }
     }
 
-    fun updateStatus(text: String, state: OrbVisualState, mode: AgentMode) {
+    fun updateStatus(text: String, state: OrbVisualState, mode: AgentMode, step: Int = 0) {
         mainHandler.post {
             statusTextView?.text = text
+            stepBadgeView?.apply {
+                visibility = if (step > 0) View.VISIBLE else View.GONE
+                this.text = if (step < 10) "0$step" else "$step"
+            }
             orbView?.setState(state)
-            guideCanvasView?.setEdgeGlowActive(state == OrbVisualState.ACTING || state == OrbVisualState.THINKING || state == OrbVisualState.LISTENING)
+            guideCanvasView?.setEdgeGlowActive(
+                state == OrbVisualState.ACTING ||
+                    state == OrbVisualState.THINKING ||
+                    state == OrbVisualState.LISTENING
+            )
         }
     }
 
     fun showHighlight(rect: Rect, label: String) {
-        mainHandler.post {
-            guideCanvasView?.showHighlight(rect, label)
-        }
+        mainHandler.post { guideCanvasView?.showHighlight(rect, label) }
     }
 
     fun showTapRipple(x: Float, y: Float) {
-        mainHandler.post {
-            guideCanvasView?.triggerRipple(x, y)
-        }
+        mainHandler.post { guideCanvasView?.triggerRipple(x, y) }
     }
 
     fun updateXRayNodes(enabled: Boolean, nodes: List<UiNodeInfo>) {
-        mainHandler.post {
-            guideCanvasView?.setXRayNodes(enabled, nodes)
-        }
+        mainHandler.post { guideCanvasView?.setXRayNodes(enabled, nodes) }
     }
 
     fun clearHighlight() {
-        mainHandler.post {
-            guideCanvasView?.clearHighlight()
-        }
+        mainHandler.post { guideCanvasView?.clearHighlight() }
     }
 
-    private fun buildFloatingPill(): LinearLayout {
-        val bg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(28).toFloat()
-            setColor(Color.parseColor("#E0071511"))
-            setStroke(dp(1), Color.parseColor("#88E8C67D"))
+    private fun buildDynamicIslandCapsule(): FrameLayout {
+        val outer = FrameLayout(context).apply {
+            elevation = dp(18).toFloat()
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(32).toFloat()
+                colors = intArrayOf(
+                    Color.parseColor("#EC05100D"),
+                    Color.parseColor("#F2081B15")
+                )
+                orientation = GradientDrawable.Orientation.TOP_BOTTOM
+                setStroke(dp(1), Color.parseColor("#99E8C67D"))
+            }
         }
 
-        val container = LinearLayout(context).apply {
+        val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = bg
-            setPadding(dp(10), dp(8), dp(12), dp(8))
-            elevation = dp(12).toFloat()
+            setPadding(dp(10), dp(7), dp(10), dp(7))
         }
 
-        val orb = MiniOrbDotView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        val orb = LivingJadeOrbView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             setOnClickListener { onOrbTap() }
         }
         orbView = orb
@@ -154,35 +163,54 @@ class AuraOverlayController(
         val text = TextView(context).apply {
             this.text = "Aura · Ready"
             setTextColor(Color.parseColor("#ECFDF5"))
-            textSize = 12f
+            textSize = 12.5f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             maxLines = 1
-            maxWidth = dp(190)
-            setPadding(dp(10), 0, dp(10), 0)
+            maxWidth = dp(180)
+            setPadding(dp(10), 0, dp(8), 0)
             setOnClickListener { onOrbTap() }
         }
         statusTextView = text
 
-        val stopBg = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(14).toFloat()
-            setColor(Color.parseColor("#33FB7185"))
-            setStroke(dp(1), Color.parseColor("#88FB7185"))
-        }
-        val stopBtn = TextView(context).apply {
-            this.text = "STOP"
-            setTextColor(Color.parseColor("#FECDD3"))
+        val stepBadge = TextView(context).apply {
+            this.text = "01"
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#E8C67D"))
             textSize = 10f
             typeface = Typeface.MONOSPACE
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = stopBg
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#26E8C67D"))
+                setStroke(1, Color.parseColor("#66E8C67D"))
+            }
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+        }
+        stepBadgeView = stepBadge
+
+        val closeBtn = TextView(context).apply {
+            this.text = "✕"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#ECFDF5"))
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#24FFFFFF"))
+            }
             setOnClickListener { onStopTap() }
         }
 
-        container.addView(orb)
-        container.addView(text)
-        container.addView(stopBtn)
-        return container
+        row.addView(orb)
+        row.addView(text)
+        row.addView(stepBadge)
+        row.addView(closeBtn)
+        outer.addView(row)
+        return outer
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -202,7 +230,7 @@ class AuraOverlayController(
                 }
                 MotionEvent.ACTION_MOVE -> {
                     params.x = initialX + (event.rawX - touchX).toInt()
-                    params.y = initialY - (event.rawY - touchY).toInt()
+                    params.y = initialY + (event.rawY - touchY).toInt()
                     runCatching { windowManager.updateViewLayout(view, params) }
                     true
                 }
@@ -213,13 +241,23 @@ class AuraOverlayController(
 
     private fun dp(value: Int): Int = (value * context.resources.displayMetrics.density).toInt()
 
-    private class MiniOrbDotView(context: Context) : View(context) {
+    private class LivingJadeOrbView(context: Context) : View(context) {
         private var state: OrbVisualState = OrbVisualState.IDLE
+        private var phase = 0f
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 2.5f
-            color = Color.parseColor("#99E8C67D")
+        }
+        private val animator = ValueAnimator.ofFloat(0f, (Math.PI * 2).toFloat()).apply {
+            duration = 2200L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                phase = it.animatedValue as Float
+                invalidate()
+            }
+            start()
         }
 
         fun setState(s: OrbVisualState) {
@@ -227,18 +265,49 @@ class AuraOverlayController(
             invalidate()
         }
 
+        fun stopAnim() {
+            animator.cancel()
+        }
+
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f
             val cy = height / 2f
-            val r = (minOf(width, height) / 2f) - 2f
-            val colors = if (state == OrbVisualState.PAUSED) {
+            val pulse = 0.90f + 0.08f * sin(phase)
+            val r = (minOf(width, height) * 0.37f) * pulse
+            val paused = state == OrbVisualState.PAUSED
+
+            // Outer soft halo ripple
+            if (state != OrbVisualState.IDLE) {
+                ringPaint.color = if (paused) Color.parseColor("#88F59E0B") else Color.parseColor("#9934D399")
+                val rippleR = r + (width * 0.12f) * ((phase / (Math.PI * 2).toFloat()))
+                ringPaint.alpha = (180 * (1f - phase / (Math.PI * 2).toFloat())).toInt()
+                canvas.drawCircle(cx, cy, rippleR, ringPaint)
+            }
+
+            // Molten jade & champagne gold core
+            val colors = if (paused) {
                 intArrayOf(Color.parseColor("#FEF3C7"), Color.parseColor("#F59E0B"), Color.parseColor("#78350F"))
             } else {
-                intArrayOf(Color.parseColor("#FEF3C7"), Color.parseColor("#34D399"), Color.parseColor("#065F46"))
+                intArrayOf(Color.parseColor("#FEF3C7"), Color.parseColor("#6EE7B7"), Color.parseColor("#10B981"), Color.parseColor("#064E3B"))
             }
-            paint.shader = RadialGradient(cx - r * 0.25f, cy - r * 0.25f, r * 1.2f, colors, null, Shader.TileMode.CLAMP)
+            paint.shader = RadialGradient(
+                cx - r * 0.28f, cy - r * 0.28f, r * 1.25f,
+                colors, null, Shader.TileMode.CLAMP
+            )
             canvas.drawCircle(cx, cy, r, paint)
-            canvas.drawCircle(cx, cy, r, rimPaint)
+
+            // Champagne gold rim
+            ringPaint.color = Color.parseColor("#AAE8C67D")
+            ringPaint.alpha = 180
+            canvas.drawCircle(cx, cy, r, ringPaint)
+
+            // Specular crystal highlight
+            paint.shader = RadialGradient(
+                cx - r * 0.32f, cy - r * 0.34f, r * 0.42f,
+                intArrayOf(Color.parseColor("#CCFFFFFF"), Color.TRANSPARENT),
+                null, Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx - r * 0.32f, cy - r * 0.34f, r * 0.42f, paint)
         }
     }
 
@@ -252,11 +321,22 @@ class AuraOverlayController(
         private var edgeGlowActive = false
         private var xrayEnabled = false
         private var xrayNodes: List<UiNodeInfo> = emptyList()
+        private var edgePhase = 0f
+
+        private val edgeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 2800L
+            repeatCount = ValueAnimator.INFINITE
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                edgePhase = it.animatedValue as Float
+                if (edgeGlowActive) invalidate()
+            }
+            start()
+        }
 
         private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 10f
-            color = Color.parseColor("#9910B981")
+            strokeWidth = 9f
         }
         private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -269,7 +349,7 @@ class AuraOverlayController(
             color = Color.parseColor("#FFE8C67D")
         }
         private val labelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#EB071511")
+            color = Color.parseColor("#EE071511")
         }
         private val labelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#ECFDF5")
@@ -279,7 +359,7 @@ class AuraOverlayController(
         private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = 8f
-            color = Color.parseColor("#10B981")
+            color = Color.parseColor("#34D399")
         }
         private val xrayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
@@ -293,57 +373,44 @@ class AuraOverlayController(
             typeface = Typeface.MONOSPACE
         }
 
-        fun setEdgeGlowActive(active: Boolean) {
-            edgeGlowActive = active
-            invalidate()
-        }
-
-        fun showHighlight(rect: Rect, label: String) {
-            highlightRect = Rect(rect)
-            highlightLabel = label.take(36)
-            invalidate()
-        }
-
-        fun clearHighlight() {
-            highlightRect = null
-            highlightLabel = ""
-            invalidate()
-        }
-
-        fun setXRayNodes(enabled: Boolean, nodes: List<UiNodeInfo>) {
-            xrayEnabled = enabled
-            xrayNodes = nodes
-            invalidate()
-        }
+        fun setEdgeGlowActive(active: Boolean) { edgeGlowActive = active; invalidate() }
+        fun showHighlight(rect: Rect, label: String) { highlightRect = Rect(rect); highlightLabel = label.take(36); invalidate() }
+        fun clearHighlight() { highlightRect = null; highlightLabel = ""; invalidate() }
+        fun setXRayNodes(enabled: Boolean, nodes: List<UiNodeInfo>) { xrayEnabled = enabled; xrayNodes = nodes; invalidate() }
+        fun stopAnim() { edgeAnimator.cancel() }
 
         fun triggerRipple(x: Float, y: Float) {
             rippleX = x
             rippleY = y
-            rippleRadius = 18f
+            rippleRadius = 16f
             rippleAlpha = 255
             animateRipple()
         }
 
         private fun animateRipple() {
             if (rippleAlpha <= 0) return
-            rippleRadius += 12f
+            rippleRadius += 14f
             rippleAlpha = (rippleAlpha - 18).coerceAtLeast(0)
             invalidate()
-            postDelayed({ animateRipple() }, 24)
+            postDelayed({ animateRipple() }, 20)
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
 
-            // Active Obsidian Emerald border aura
             if (edgeGlowActive) {
-                canvas.drawRoundRect(
-                    RectF(5f, 5f, width - 5f, height - 5f),
-                    56f, 56f, edgePaint
+                edgePaint.shader = LinearGradient(
+                    0f, height * edgePhase, width.toFloat(), height * (1f - edgePhase),
+                    intArrayOf(
+                        Color.parseColor("#BB10B981"),
+                        Color.parseColor("#AAE8C67D"),
+                        Color.parseColor("#BB34D399")
+                    ),
+                    null, Shader.TileMode.CLAMP
                 )
+                canvas.drawRoundRect(RectF(4f, 4f, width - 4f, height - 4f), 60f, 60f, edgePaint)
             }
 
-            // X-Ray UI-Tree debug overlay
             if (xrayEnabled) {
                 xrayNodes.forEach { node ->
                     canvas.drawRect(node.bounds, xrayPaint)
@@ -351,18 +418,14 @@ class AuraOverlayController(
                 }
             }
 
-            // Guide Mode spotlight frame + label
             highlightRect?.let { r ->
                 val rf = RectF(r.left - 8f, r.top - 8f, r.right + 8f, r.bottom + 8f)
                 canvas.drawRoundRect(rf, 24f, 24f, highlightPaint)
-                canvas.drawRoundRect(
-                    RectF(rf.left - 6f, rf.top - 6f, rf.right + 6f, rf.bottom + 6f),
-                    28f, 28f, goldBracketPaint
-                )
+                canvas.drawRoundRect(RectF(rf.left - 6f, rf.top - 6f, rf.right + 6f, rf.bottom + 6f), 28f, 28f, goldBracketPaint)
                 if (highlightLabel.isNotEmpty()) {
                     val tw = labelTextPaint.measureText(highlightLabel)
                     val left = rf.left.coerceIn(24f, (width - tw - 64f).coerceAtLeast(24f))
-                    val top = (rf.top - 74f).coerceAtLeast(100f)
+                    val top = (rf.top - 74f).coerceAtLeast(110f)
                     val pillRect = RectF(left, top, left + tw + 44f, top + 56f)
                     canvas.drawRoundRect(pillRect, 20f, 20f, labelBgPaint)
                     canvas.drawRoundRect(pillRect, 20f, 20f, goldBracketPaint)
@@ -370,10 +433,11 @@ class AuraOverlayController(
                 }
             }
 
-            // Act Mode tap ripple
             if (rippleAlpha > 0) {
                 ripplePaint.alpha = rippleAlpha
                 canvas.drawCircle(rippleX, rippleY, rippleRadius, ripplePaint)
+                ripplePaint.alpha = (rippleAlpha * 0.55f).toInt()
+                canvas.drawCircle(rippleX, rippleY, rippleRadius * 0.55f, ripplePaint)
             }
         }
     }

@@ -3,9 +3,14 @@ package com.aura.agent.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.util.Base64
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.aura.agent.AuraApplication
@@ -16,10 +21,28 @@ import com.aura.agent.model.ParsedScreen
 import com.aura.agent.model.UiNodeInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.ByteArrayOutputStream
+import kotlin.coroutines.resume
 
 class AuraAccessibilityService : AccessibilityService() {
 
     private var overlayController: AuraOverlayController? = null
+
+    private val knownPackages = mapOf(
+        "youtube" to "com.google.android.youtube",
+        "swiggy" to "in.swiggy.android",
+        "zomato" to "com.application.zomato",
+        "whatsapp" to "com.whatsapp",
+        "instagram" to "com.instagram.android",
+        "amazon" to "in.amazon.mShop.android.shopping",
+        "flipkart" to "com.flipkart.android",
+        "chrome" to "com.android.chrome",
+        "maps" to "com.google.android.apps.maps",
+        "spotify" to "com.spotify.music",
+        "gmail" to "com.google.android.gm",
+        "telegram" to "org.telegram.messenger"
+    )
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -35,7 +58,7 @@ class AuraAccessibilityService : AccessibilityService() {
                 startActivity(intent)
             },
             onStopTap = {
-                (application as? AuraApplication)?.agentEngine?.stop("Stopped from floating orb")
+                (application as? AuraApplication)?.agentEngine?.stop("Stopped from Dynamic Pill")
             }
         )
 
@@ -46,11 +69,11 @@ class AuraAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Agent loop polls snapshots on demand for predictable token usage & speed.
+        // Polled on demand for speed and minimal battery usage.
     }
 
     override fun onInterrupt() {
-        overlayController?.updateStatus("Aura · Paused", OrbVisualState.PAUSED, AgentMode.GUIDE)
+        overlayController?.updateStatus("Paused", OrbVisualState.PAUSED, AgentMode.GUIDE)
     }
 
     override fun onDestroy() {
@@ -60,8 +83,27 @@ class AuraAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /**
+     * Picks the best non-Aura active window root so our own floating pill never hides
+     * the real target app (YouTube, Swiggy, Settings, etc.).
+     */
+    private fun getActiveAppRoot(): AccessibilityNodeInfo? {
+        val current = rootInActiveWindow
+        if (current != null && current.packageName?.toString() != "com.aura.agent") {
+            return current
+        }
+        return windows
+            ?.firstOrNull { w ->
+                val p = w.root?.packageName?.toString()
+                p != null && p != "com.aura.agent" && p != "com.android.systemui"
+            }
+            ?.root ?: current
+    }
+
+    fun getCurrentPackageName(): String = getActiveAppRoot()?.packageName?.toString().orEmpty()
+
     fun captureScreen(privacyShield: Boolean): ParsedScreen {
-        val screen = UiTreeParser.parse(rootInActiveWindow, privacyShield)
+        val screen = UiTreeParser.parse(getActiveAppRoot(), privacyShield)
         val settings = (application as? AuraApplication)?.store?.settings?.value
         if (settings?.xrayOverlayEnabled == true) {
             overlayController?.updateXRayNodes(true, screen.nodes)
@@ -71,11 +113,53 @@ class AuraAccessibilityService : AccessibilityService() {
         return screen
     }
 
+    /**
+     * Android 11+ Multimodal Vision: captures a lightweight compressed JPEG of the screen
+     * WITHOUT triggering a MediaProjection permission popup!
+     */
+    suspend fun captureScreenshotBase64(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return suspendCancellableCoroutine { cont ->
+            runCatching {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            val base64 = runCatching {
+                                val hw = Bitmap.wrapHardwareBuffer(result.hardwareBuffer, result.colorSpace)
+                                result.hardwareBuffer.close()
+                                val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                                hw?.recycle()
+                                if (soft == null) return@runCatching null
+                                val targetW = 540
+                                val targetH = ((soft.height.toFloat() / soft.width) * targetW).toInt().coerceAtLeast(100)
+                                val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
+                                soft.recycle()
+                                val out = ByteArrayOutputStream()
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 62, out)
+                                scaled.recycle()
+                                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                            }.getOrNull()
+                            if (cont.isActive) cont.resume(base64)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                )
+            }.onFailure {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+    }
+
     fun showOverlay() { overlayController?.show() }
     fun hideOverlay() { overlayController?.hide() }
 
-    fun updateOverlayStatus(text: String, state: OrbVisualState, mode: AgentMode) {
-        overlayController?.updateStatus(text, state, mode)
+    fun updateOverlayStatus(text: String, state: OrbVisualState, mode: AgentMode, step: Int = 0) {
+        overlayController?.updateStatus(text, state, mode, step)
     }
 
     fun showGuideHighlight(node: UiNodeInfo, label: String) {
@@ -86,13 +170,46 @@ class AuraAccessibilityService : AccessibilityService() {
         overlayController?.clearHighlight()
     }
 
-    fun performTap(x: Float, y: Float): Boolean {
+    /**
+     * Hybrid Tap: tries Accessibility ACTION_CLICK on matching node (or clickable parent) first,
+     * and ALWAYS pairs with a fast coordinate gesture fallback for custom views like YouTube/Swiggy.
+     */
+    fun performSmartTap(x: Float, y: Float, targetBounds: Rect? = null): Boolean {
         overlayController?.showTapRipple(x, y)
+
+        if (targetBounds != null) {
+            val root = getActiveAppRoot()
+            val node = findNodeByBounds(root, targetBounds)
+            if (node != null) {
+                var cur: AccessibilityNodeInfo? = node
+                var depth = 0
+                while (cur != null && depth < 4) {
+                    if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return true
+                    }
+                    cur = cur.parent
+                    depth++
+                }
+            }
+        }
+
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 75))
             .build()
         return dispatchGesture(gesture, null, null)
+    }
+
+    private fun findNodeByBounds(node: AccessibilityNodeInfo?, target: Rect): AccessibilityNodeInfo? {
+        if (node == null) return null
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r == target) return node
+        for (i in 0 until node.childCount) {
+            val found = findNodeByBounds(node.getChild(i), target)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun performScroll(direction: String): Boolean {
@@ -102,26 +219,33 @@ class AuraAccessibilityService : AccessibilityService() {
         val endY: Float
         when (direction.lowercase()) {
             "up" -> { startY = dm.heightPixels * 0.30f; endY = dm.heightPixels * 0.78f }
-            else -> { startY = dm.heightPixels * 0.78f; endY = dm.heightPixels * 0.28f }
+            else -> { startY = dm.heightPixels * 0.76f; endY = dm.heightPixels * 0.26f }
         }
         val path = Path().apply {
             moveTo(cx, startY)
             lineTo(cx, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, 320))
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 260))
             .build()
         return dispatchGesture(gesture, null, null)
     }
 
-    fun performTypeText(text: String, targetBounds: Rect? = null): Boolean {
-        val root = rootInActiveWindow ?: return false
+    fun performTypeText(text: String, targetBounds: Rect? = null, submitSearch: Boolean = true): Boolean {
+        val root = getActiveAppRoot() ?: return false
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val target = focused ?: findFirstEditable(root, targetBounds) ?: return false
+
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
-        return target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        val typed = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        // Automatically press Search / Enter (IME_ENTER) for YouTube, Swiggy, Amazon, etc.!
+        if (submitSearch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return typed
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?, targetBounds: Rect?): AccessibilityNodeInfo? {
@@ -139,26 +263,39 @@ class AuraAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun performGlobalNav(type: String): Boolean {
-        return when (type) {
-            "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
-            "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
-            "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
-            else -> false
-        }
+    fun performGlobalNav(type: String): Boolean = when (type) {
+        "back" -> performGlobalAction(GLOBAL_ACTION_BACK)
+        "home" -> performGlobalAction(GLOBAL_ACTION_HOME)
+        "recents" -> performGlobalAction(GLOBAL_ACTION_RECENTS)
+        else -> false
     }
 
     fun openAppByQuery(packageOrName: String): Boolean {
+        val q = packageOrName.lowercase().trim()
+        if (q == "settings") {
+            startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return true
+        }
+
+        val mapped = knownPackages[q] ?: knownPackages.entries.firstOrNull { q.contains(it.key) }?.value
         val pm = packageManager
+        if (mapped != null) {
+            val intent = pm.getLaunchIntentForPackage(mapped)
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                return true
+            }
+        }
+
         val direct = pm.getLaunchIntentForPackage(packageOrName)
         if (direct != null) {
             direct.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(direct)
             return true
         }
-        val q = packageOrName.lowercase().trim()
-        val apps = pm.getInstalledApplications(0)
-        val match = apps.firstOrNull {
+
+        val match = pm.getInstalledApplications(0).firstOrNull {
             val label = pm.getApplicationLabel(it).toString().lowercase()
             label == q || label.contains(q) || it.packageName.lowercase().contains(q)
         } ?: return false

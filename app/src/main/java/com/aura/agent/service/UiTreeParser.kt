@@ -9,13 +9,12 @@ import org.json.JSONObject
 
 object UiTreeParser {
 
-    // Banking, UPI, and wallet apps blocked when Privacy Shield is ON
     private val SENSITIVE_PACKAGES = setOf(
-        "com.google.android.apps.nbu.paisa.user", // Google Pay
-        "com.phonepe.app",                        // PhonePe
-        "net.one97.paytm",                        // Paytm
-        "in.org.npci.upiapp",                     // BHIM
-        "com.dreamplug.androidapp",               // CRED
+        "com.google.android.apps.nbu.paisa.user",
+        "com.phonepe.app",
+        "net.one97.paytm",
+        "in.org.npci.upiapp",
+        "com.dreamplug.androidapp",
         "com.csam.icici.bank.imobile",
         "com.sbi.lotusintouch",
         "com.snapwork.hdfc",
@@ -64,10 +63,15 @@ object UiTreeParser {
         var nextId = 1
 
         fun traverse(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 22 || collected.size >= 140) return
+            if (node == null || depth > 18 || collected.size >= 75) return
+
+            // Skip our own Aura floating overlay nodes so the AI never clicks itself!
+            val nodePkg = node.packageName?.toString().orEmpty()
+            if (nodePkg == "com.aura.agent" && pkg != "com.aura.agent") return
+
             val rect = Rect()
             node.getBoundsInScreen(rect)
-            val validSize = rect.width() > 8 && rect.height() > 8
+            val validSize = rect.width() > 14 && rect.height() > 14 && rect.top >= 0
 
             var text = node.text?.toString()?.trim().orEmpty()
             var desc = node.contentDescription?.toString()?.trim().orEmpty()
@@ -80,7 +84,7 @@ object UiTreeParser {
 
             if (privacyShield) {
                 if (isPassword && text.isNotEmpty()) {
-                    text = "[REDACTED_PASSWORD]"
+                    text = "[REDACTED]"
                     redactedCount++
                 }
                 if (text.contains("otp", ignoreCase = true) || desc.contains("otp", ignoreCase = true)) {
@@ -93,17 +97,17 @@ object UiTreeParser {
                 }
             }
 
-            val interesting = validSize && (
-                text.isNotEmpty() || desc.isNotEmpty() || isClickable || isEditable || isScrollable
-            )
+            // Keep only meaningful nodes (dramatically reduces tokens & speeds up Gemini!)
+            val hasLabel = text.isNotEmpty() || desc.isNotEmpty()
+            val interesting = validSize && (hasLabel || isEditable || (isClickable && viewId.isNotEmpty()))
 
             if (interesting) {
                 collected.add(
                     UiNodeInfo(
                         id = nextId++,
-                        text = text.take(80),
-                        contentDesc = desc.take(60),
-                        viewId = viewId.take(40),
+                        text = text.take(70),
+                        contentDesc = desc.take(55),
+                        viewId = viewId.take(30),
                         className = cls.substringAfterLast("."),
                         bounds = Rect(rect),
                         isClickable = isClickable,
@@ -115,8 +119,7 @@ object UiTreeParser {
             }
 
             for (i in 0 until node.childCount) {
-                val child = node.getChild(i)
-                traverse(child, depth + 1)
+                traverse(node.getChild(i), depth + 1)
             }
         }
 
@@ -125,24 +128,17 @@ object UiTreeParser {
         val jsonArr = JSONArray()
         collected.forEach { n ->
             jsonArr.put(JSONObject().apply {
-                put("id", n.id)
+                put("i", n.id)
                 if (n.text.isNotEmpty()) put("t", n.text)
-                if (n.contentDesc.isNotEmpty()) put("d", n.contentDesc)
-                if (n.viewId.isNotEmpty()) put("v", n.viewId)
-                put("c", n.className)
+                if (n.contentDesc.isNotEmpty() && n.contentDesc != n.text) put("d", n.contentDesc)
+                if (n.isEditable) put("e", 1)
+                if (n.isClickable) put("k", 1)
                 put("xy", "${n.centerX},${n.centerY}")
-                val flags = buildString {
-                    if (n.isClickable) append("K")
-                    if (n.isEditable) append("E")
-                    if (n.isScrollable) append("S")
-                    if (n.isPassword) append("P")
-                }
-                if (flags.isNotEmpty()) put("f", flags)
             })
         }
 
         val jsonStr = jsonArr.toString()
-        val estTokens = (jsonStr.length / 4).coerceAtLeast(25)
+        val estTokens = (jsonStr.length / 4).coerceAtLeast(20)
 
         return ParsedScreen(
             packageName = pkg,

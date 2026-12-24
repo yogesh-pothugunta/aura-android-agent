@@ -57,7 +57,8 @@ data class AgentAction(
     val direction: String? = null,
     val packageName: String? = null,
     val reason: String? = null,
-    val memoryUpdate: String? = null
+    val memoryUpdate: String? = null,
+    val submit: Boolean = false
 )
 
 data class RunRecord(
@@ -82,9 +83,9 @@ data class SkillRecipe(
 data class AuraSettings(
     val geminiApiKey: String = "",
     val geminiModel: String = "gemini-2.5-flash",
-    val fallbackBaseUrl: String = "https://api.groq.com/openai/v1",
+    val fallbackBaseUrl: String = "https://openrouter.ai/api/v1",
     val fallbackApiKey: String = "",
-    val fallbackModel: String = "llama-3.3-70b-versatile",
+    val fallbackModel: String = "meta-llama/llama-3.3-70b-instruct:free",
     val defaultMode: AgentMode = AgentMode.ACT,
     val languageTag: String = "en-IN", // "en-IN" or "te-IN"
     val privacyShieldEnabled: Boolean = true,
