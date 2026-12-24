@@ -72,12 +72,24 @@ data class RunRecord(
     val timestampMs: Long
 )
 
+data class RecordedStep(
+    val type: String, // open_app, tap, type_text, scroll, back, home
+    val packageName: String? = null,
+    val label: String? = null,
+    val text: String? = null,
+    val direction: String? = null,
+    val relX: Float? = null,
+    val relY: Float? = null,
+    val submit: Boolean = false
+)
+
 data class SkillRecipe(
     val id: String,
     val title: String,
     val command: String,
     val description: String,
-    val mode: AgentMode
+    val mode: AgentMode,
+    val recordedSteps: List<RecordedStep> = emptyList()
 )
 
 data class AuraSettings(

@@ -24,6 +24,7 @@ import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import com.aura.agent.model.AgentMode
 import com.aura.agent.model.OrbVisualState
@@ -50,6 +51,7 @@ class AuraOverlayController(
     private var statusTextView: TextView? = null
     private var stepBadgeView: TextView? = null
     private var orbView: LivingJadeOrbView? = null
+    private var safetyGateView: View? = null
     private var isAdded = false
 
     fun show() {
@@ -91,6 +93,7 @@ class AuraOverlayController(
     fun hide() {
         mainHandler.post {
             if (!isAdded) return@post
+            dismissSafetyGate()
             orbView?.stopAnim()
             guideCanvasView?.stopAnim()
             runCatching { guideCanvasView?.let { windowManager.removeView(it) } }
@@ -98,6 +101,124 @@ class AuraOverlayController(
             guideCanvasView = null
             capsuleView = null
             isAdded = false
+        }
+    }
+
+    /**
+     * Floating Obsidian Emerald Slide-to-Confirm Safety Gate over any app
+     * before sensitive actions (Pay, Place Order, Send Money, Delete Account).
+     */
+    fun showSafetyGate(targetLabel: String, onApprove: () -> Unit, onAbort: () -> Unit) {
+        mainHandler.post {
+            dismissSafetyGate()
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                elevation = dp(24).toFloat()
+                setPadding(dp(18), dp(16), dp(18), dp(16))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(24).toFloat()
+                    setColor(Color.parseColor("#F5071511"))
+                    setStroke(dp(1), Color.parseColor("#CCE8C67D"))
+                }
+            }
+
+            val badge = TextView(context).apply {
+                text = "SAFETY GATE · YOUR APPROVAL"
+                setTextColor(Color.parseColor("#E8C67D"))
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+            }
+
+            val title = TextView(context).apply {
+                text = "Confirm \"$targetLabel\""
+                setTextColor(Color.parseColor("#ECFDF5"))
+                textSize = 15f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                setPadding(0, dp(4), 0, dp(10))
+            }
+
+            val sliderLabel = TextView(context).apply {
+                text = "Slide right to approve →"
+                setTextColor(Color.parseColor("#B3ECFDF5"))
+                textSize = 11f
+                setPadding(0, 0, 0, dp(4))
+            }
+
+            val seekBar = SeekBar(context).apply {
+                max = 100
+                progress = 0
+                progressDrawable = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.parseColor("#2A10B981"))
+                    setStroke(1, Color.parseColor("#6634D399"))
+                }
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (fromUser && progress >= 88) {
+                            sliderLabel.text = "Approved ✓"
+                            dismissSafetyGate()
+                            onApprove()
+                        }
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) {
+                        if ((sb?.progress ?: 0) < 88) sb?.progress = 0
+                    }
+                })
+            }
+
+            val abortBtn = TextView(context).apply {
+                text = "ABORT & TAKE CONTROL"
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#FECDD3"))
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#33FB7185"))
+                    setStroke(1, Color.parseColor("#88FB7185"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+                setOnClickListener {
+                    dismissSafetyGate()
+                    onAbort()
+                }
+            }
+
+            card.addView(badge)
+            card.addView(title)
+            card.addView(sliderLabel)
+            card.addView(seekBar)
+            card.addView(abortBtn)
+
+            val params = WindowManager.LayoutParams(
+                (context.resources.displayMetrics.widthPixels * 0.9f).toInt(),
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                y = dp(48)
+            }
+            runCatching {
+                windowManager.addView(card, params)
+                safetyGateView = card
+            }
+        }
+    }
+
+    fun dismissSafetyGate() {
+        mainHandler.post {
+            runCatching { safetyGateView?.let { windowManager.removeView(it) } }
+            safetyGateView = null
         }
     }
 

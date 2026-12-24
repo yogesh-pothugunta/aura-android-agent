@@ -8,9 +8,12 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.Settings
 import android.util.Base64
 import android.view.Display
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.aura.agent.AuraApplication
@@ -28,6 +31,7 @@ import kotlin.coroutines.resume
 class AuraAccessibilityService : AccessibilityService() {
 
     private var overlayController: AuraOverlayController? = null
+    private var lastVolDownTimeMs = 0L
 
     private val knownPackages = mapOf(
         "youtube" to "com.google.android.youtube",
@@ -74,6 +78,31 @@ class AuraAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         overlayController?.updateStatus("Paused", OrbVisualState.PAUSED, AgentMode.GUIDE)
+    }
+
+    /**
+     * Hardware Emergency Kill-Switch: double-press Volume Down within 600ms
+     * while Aura is running to immediately halt automation & return control.
+     */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN && event.action == KeyEvent.ACTION_DOWN) {
+            val engine = (application as? AuraApplication)?.agentEngine
+            if (engine?.uiState?.value?.isRunning == true) {
+                val now = System.currentTimeMillis()
+                if (now - lastVolDownTimeMs < 600L) {
+                    lastVolDownTimeMs = 0L
+                    engine.stop("Emergency stop (Volume Down ×2)")
+                    overlayController?.dismissSafetyGate()
+                    runCatching {
+                        val vib = getSystemService(VIBRATOR_SERVICE) as? Vibrator
+                        vib?.vibrate(VibrationEffect.createOneShot(120, VibrationEffect.DEFAULT_AMPLITUDE))
+                    }
+                    return true
+                }
+                lastVolDownTimeMs = now
+            }
+        }
+        return super.onKeyEvent(event)
     }
 
     override fun onDestroy() {
@@ -169,6 +198,17 @@ class AuraAccessibilityService : AccessibilityService() {
     fun clearHighlight() {
         overlayController?.clearHighlight()
     }
+
+    fun showSafetyGate(label: String, onApprove: () -> Unit, onAbort: () -> Unit) {
+        overlayController?.showSafetyGate(label, onApprove, onAbort)
+    }
+
+    fun dismissSafetyGate() {
+        overlayController?.dismissSafetyGate()
+    }
+
+    fun screenWidth(): Int = resources.displayMetrics.widthPixels.coerceAtLeast(1)
+    fun screenHeight(): Int = resources.displayMetrics.heightPixels.coerceAtLeast(1)
 
     /**
      * Hybrid Tap: tries Accessibility ACTION_CLICK on matching node (or clickable parent) first,

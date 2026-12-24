@@ -5,7 +5,9 @@ import com.aura.agent.model.AgentMode
 import com.aura.agent.model.AgentUiSnapshot
 import com.aura.agent.model.AuraSettings
 import com.aura.agent.model.OrbVisualState
+import com.aura.agent.model.RecordedStep
 import com.aura.agent.model.RunRecord
+import com.aura.agent.model.SkillRecipe
 import com.aura.agent.service.AuraAccessibilityService
 import com.aura.agent.service.UiTreeParser
 import kotlinx.coroutines.CoroutineScope
@@ -18,7 +20,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.UUID
+import kotlin.coroutines.resume
 
 class AuraAgentEngine(
     private val store: AuraStore,
@@ -85,6 +89,7 @@ class AuraAgentEngine(
 
         runJob = scope.launch {
             val history = mutableListOf<String>()
+            val recordedSteps = mutableListOf<RecordedStep>()
             var lastActionSig = ""
             var repeatCount = 0
             var recoveryHint: String? = null
@@ -168,14 +173,21 @@ class AuraAgentEngine(
                     val targetNode = action.nodeId?.let { id -> screen.nodes.firstOrNull { it.id == id } }
                     val targetLabel = targetNode?.displayLabel.orEmpty()
 
-                    // Hard safety gate before payment / order / transfer buttons
+                    // Floating Slide-to-Confirm Safety Gate before payment / order / transfer buttons
                     if (action.type == "tap" && settings.privacyShieldEnabled &&
                         UiTreeParser.isSensitivePaymentOrCheckout(targetLabel)
                     ) {
-                        val msg = "Reached \"$targetLabel\" — please complete payment safely."
-                        pauseForHandoff(msg, service, settings.languageTag)
-                        finalStatus = "Handoff"
-                        break
+                        val msg = "Reached \"$targetLabel\" — slide to approve or abort."
+                        _uiState.update { it.copy(orbState = OrbVisualState.PAUSED, statusMessage = msg, pendingSafetyReason = msg) }
+                        service.updateOverlayStatus("Approve?", OrbVisualState.PAUSED, activeMode, step)
+                        voice.speak("Please confirm $targetLabel", settings.languageTag)
+                        val approved = awaitSafetyApproval(service, targetLabel)
+                        if (!approved) {
+                            updateTimeline("ABORTED by user at: $targetLabel")
+                            finalStatus = "Handoff"
+                            break
+                        }
+                        updateTimeline("APPROVED by user: $targetLabel")
                     }
 
                     val desc = action.reason ?: action.type
@@ -190,6 +202,7 @@ class AuraAgentEngine(
                             _uiState.update { it.copy(orbState = OrbVisualState.ACTING, statusMessage = "Opening $app…") }
                             service.updateOverlayStatus("Opening $app", OrbVisualState.ACTING, activeMode, step)
                             service.openAppByQuery(app)
+                            recordedSteps.add(RecordedStep(type = "open_app", packageName = app))
                             waitForAppChange(service, beforePkg, maxWaitMs = 1900)
                         }
                         "highlight" -> {
@@ -210,6 +223,14 @@ class AuraAgentEngine(
                                 }
                                 service.updateOverlayStatus(desc.take(26), OrbVisualState.ACTING, activeMode, step)
                                 service.performSmartTap(tx, ty, targetNode?.bounds)
+                                recordedSteps.add(
+                                    RecordedStep(
+                                        type = "tap",
+                                        label = targetLabel.takeIf { it.isNotBlank() },
+                                        relX = tx / service.screenWidth(),
+                                        relY = ty / service.screenHeight()
+                                    )
+                                )
                                 waitForUiSettle(maxWaitMs = 950)
                             }
                         }
@@ -221,15 +242,19 @@ class AuraAgentEngine(
                                 delay(260)
                             }
                             service.performTypeText(txt, targetNode?.bounds, submitSearch = action.submit)
+                            recordedSteps.add(RecordedStep(type = "type_text", text = txt, submit = action.submit))
                             waitForUiSettle(maxWaitMs = 1100)
                         }
                         "scroll" -> {
-                            service.updateOverlayStatus("Scrolling ${action.direction ?: "down"}", OrbVisualState.ACTING, activeMode, step)
-                            service.performScroll(action.direction ?: "down")
+                            val dir = action.direction ?: "down"
+                            service.updateOverlayStatus("Scrolling $dir", OrbVisualState.ACTING, activeMode, step)
+                            service.performScroll(dir)
+                            recordedSteps.add(RecordedStep(type = "scroll", direction = dir))
                             delay(650)
                         }
                         "back", "home", "recents" -> {
                             service.performGlobalNav(action.type)
+                            recordedSteps.add(RecordedStep(type = action.type))
                             delay(650)
                         }
                         "ask_user", "handoff_to_user" -> {
@@ -252,6 +277,15 @@ class AuraAgentEngine(
                 val savingsPct = ((1.0 - (totalEstTokens.toDouble() / baselineScreenshotTokens)) * 100)
                     .toInt()
                     .coerceIn(10, 96)
+
+                if (finalStatus == "Done" && activeMode == AgentMode.ACT && recordedSteps.size >= 2) {
+                    store.saveMacroSkill(
+                        title = cleanGoal.take(28),
+                        command = cleanGoal,
+                        mode = activeMode,
+                        steps = recordedSteps
+                    )
+                }
 
                 store.addRun(
                     RunRecord(
@@ -317,9 +351,103 @@ class AuraAgentEngine(
         }
     }
 
+    /**
+     * Zero-Token Macro Replay: executes cached steps directly without calling ANY LLM API!
+     */
+    fun replayMacro(recipe: SkillRecipe) {
+        if (recipe.recordedSteps.isEmpty()) {
+            startGoal(recipe.command, recipe.mode)
+            return
+        }
+        val service = AuraAccessibilityService.instance
+        if (service == null) {
+            _uiState.update { it.copy(statusMessage = "Enable Accessibility Service first.", orbState = OrbVisualState.PAUSED) }
+            return
+        }
+
+        runJob?.cancel()
+        service.showOverlay()
+        _uiState.update {
+            it.copy(
+                isRunning = true,
+                mode = recipe.mode,
+                currentGoal = recipe.title,
+                orbState = OrbVisualState.ACTING,
+                statusMessage = "Replaying (0 tokens)…",
+                timelineSteps = listOf("Zero-Token Replay: ${recipe.title}")
+            )
+        }
+
+        runJob = scope.launch {
+            val startMs = System.currentTimeMillis()
+            try {
+                recipe.recordedSteps.forEachIndexed { idx, s ->
+                    val stepNum = idx + 1
+                    _uiState.update { it.copy(stepIndex = stepNum, statusMessage = "Replay $stepNum/${recipe.recordedSteps.size}") }
+                    service.updateOverlayStatus("Replay $stepNum/${recipe.recordedSteps.size}", OrbVisualState.ACTING, recipe.mode, stepNum)
+
+                    when (s.type) {
+                        "open_app" -> {
+                            val before = service.getCurrentPackageName()
+                            service.openAppByQuery(s.packageName.orEmpty())
+                            waitForAppChange(service, before, 1800)
+                        }
+                        "tap" -> {
+                            val x = (s.relX ?: 0.5f) * service.screenWidth()
+                            val y = (s.relY ?: 0.5f) * service.screenHeight()
+                            service.performSmartTap(x, y, null)
+                            delay(850)
+                        }
+                        "type_text" -> {
+                            service.performTypeText(s.text.orEmpty(), null, s.submit)
+                            delay(950)
+                        }
+                        "scroll" -> {
+                            service.performScroll(s.direction ?: "down")
+                            delay(650)
+                        }
+                        "back", "home", "recents" -> {
+                            service.performGlobalNav(s.type)
+                            delay(600)
+                        }
+                    }
+                    updateTimeline("✓ Step $stepNum: ${s.type}")
+                }
+                val avgLat = ((System.currentTimeMillis() - startMs) / recipe.recordedSteps.size.coerceAtLeast(1))
+                store.addRun(
+                    RunRecord(
+                        id = UUID.randomUUID().toString(),
+                        goal = "[0-tok] ${recipe.title}",
+                        mode = recipe.mode,
+                        steps = recipe.recordedSteps.size,
+                        avgLatencyMs = avgLat,
+                        tokenSavingsPercent = 100,
+                        status = "Done",
+                        timestampMs = System.currentTimeMillis()
+                    )
+                )
+                voice.speak("Done!", store.settings.value.languageTag)
+                service.updateOverlayStatus("Replay ✓", OrbVisualState.IDLE, recipe.mode, 0)
+            } finally {
+                _uiState.update { it.copy(isRunning = false, orbState = OrbVisualState.IDLE) }
+            }
+        }
+    }
+
+    private suspend fun awaitSafetyApproval(service: AuraAccessibilityService, label: String): Boolean =
+        suspendCancellableCoroutine { cont ->
+            service.showSafetyGate(
+                label = label,
+                onApprove = { if (cont.isActive) cont.resume(true) },
+                onAbort = { if (cont.isActive) cont.resume(false) }
+            )
+            cont.invokeOnCancellation { service.dismissSafetyGate() }
+        }
+
     fun stop(reason: String = "Stopped") {
         runJob?.cancel()
         runJob = null
+        AuraAccessibilityService.instance?.dismissSafetyGate()
         AuraAccessibilityService.instance?.clearHighlight()
         AuraAccessibilityService.instance?.updateOverlayStatus("Ready", OrbVisualState.IDLE, _uiState.value.mode, 0)
         _uiState.update {

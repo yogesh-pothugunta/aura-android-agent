@@ -118,9 +118,9 @@ class MainActivity : ComponentActivity() {
 
                             AuraTab.SKILLS -> SkillsScreen(
                                 recipes = recipes,
-                                onRunRecipe = { cmd, mode ->
+                                onRunRecipe = { recipe ->
                                     currentTab = AuraTab.HOME
-                                    engine.startGoal(cmd, mode)
+                                    engine.replayMacro(recipe)
                                 },
                                 onDeleteRecipe = { store.deleteRecipe(it) }
                             )

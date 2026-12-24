@@ -30,7 +30,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import com.aura.agent.model.AgentMode
 import com.aura.agent.model.SkillRecipe
 import com.aura.agent.ui.components.EmeraldGlassCard
 import com.aura.agent.ui.theme.AuraColors
@@ -38,7 +37,7 @@ import com.aura.agent.ui.theme.AuraColors
 @Composable
 fun SkillsScreen(
     recipes: List<SkillRecipe>,
-    onRunRecipe: (String, AgentMode) -> Unit,
+    onRunRecipe: (SkillRecipe) -> Unit,
     onDeleteRecipe: (String) -> Unit
 ) {
     LazyColumn(
@@ -80,9 +79,13 @@ fun SkillsScreen(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            text = "${recipe.mode.name} · ONE-TAP",
+                            text = if (recipe.recordedSteps.isNotEmpty()) {
+                                "0 TOKENS · REPLAY (${recipe.recordedSteps.size} steps)"
+                            } else {
+                                "${recipe.mode.name} · AI SKILL"
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = AuraColors.JadeBright
+                            color = if (recipe.recordedSteps.isNotEmpty()) AuraColors.ChampagneGold else AuraColors.JadeBright
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
@@ -112,7 +115,7 @@ fun SkillsScreen(
                                 .background(
                                     Brush.linearGradient(listOf(AuraColors.JadePrimary, AuraColors.JadeDeep))
                                 )
-                                .clickable { onRunRecipe(recipe.command, recipe.mode) }
+                                .clickable { onRunRecipe(recipe) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center
                         ) {

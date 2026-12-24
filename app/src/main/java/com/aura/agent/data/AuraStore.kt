@@ -3,6 +3,7 @@ package com.aura.agent.data
 import android.content.Context
 import com.aura.agent.model.AgentMode
 import com.aura.agent.model.AuraSettings
+import com.aura.agent.model.RecordedStep
 import com.aura.agent.model.RunRecord
 import com.aura.agent.model.SkillRecipe
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,11 +31,11 @@ class AuraStore(context: Context) {
         return AuraSettings(
             geminiApiKey = prefs.getString("gemini_api_key", "") ?: "",
             geminiModel = prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash",
-            fallbackBaseUrl = prefs.getString("fallback_base_url", "https://api.groq.com/openai/v1")
-                ?: "https://api.groq.com/openai/v1",
+            fallbackBaseUrl = prefs.getString("fallback_base_url", "https://openrouter.ai/api/v1")
+                ?: "https://openrouter.ai/api/v1",
             fallbackApiKey = prefs.getString("fallback_api_key", "") ?: "",
-            fallbackModel = prefs.getString("fallback_model", "llama-3.3-70b-versatile")
-                ?: "llama-3.3-70b-versatile",
+            fallbackModel = prefs.getString("fallback_model", "meta-llama/llama-3.3-70b-instruct:free")
+                ?: "meta-llama/llama-3.3-70b-instruct:free",
             defaultMode = runCatching { AgentMode.valueOf(modeStr) }.getOrDefault(AgentMode.ACT),
             languageTag = prefs.getString("language_tag", "en-IN") ?: "en-IN",
             privacyShieldEnabled = prefs.getBoolean("privacy_shield", true),
@@ -101,11 +102,18 @@ class AuraStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun addRecipe(title: String, command: String, description: String, mode: AgentMode) {
-        val updated = listOf(
-            SkillRecipe(UUID.randomUUID().toString(), title, command, description, mode)
-        ) + _recipes.value
-        saveRecipes(updated)
+    fun saveMacroSkill(title: String, command: String, mode: AgentMode, steps: List<RecordedStep>) {
+        if (steps.isEmpty()) return
+        val existingFiltered = _recipes.value.filterNot { it.command.equals(command, ignoreCase = true) }
+        val newRecipe = SkillRecipe(
+            id = UUID.randomUUID().toString(),
+            title = title.take(32),
+            command = command,
+            description = "${steps.size} steps cached · 0 LLM tokens replay",
+            mode = mode,
+            recordedSteps = steps
+        )
+        saveRecipes((listOf(newRecipe) + existingFiltered).take(25))
     }
 
     fun deleteRecipe(id: String) {
@@ -116,12 +124,26 @@ class AuraStore(context: Context) {
         _recipes.value = list
         val arr = JSONArray()
         list.forEach { r ->
+            val stepsArr = JSONArray()
+            r.recordedSteps.forEach { s ->
+                stepsArr.put(JSONObject().apply {
+                    put("type", s.type)
+                    s.packageName?.let { put("packageName", it) }
+                    s.label?.let { put("label", it) }
+                    s.text?.let { put("text", it) }
+                    s.direction?.let { put("direction", it) }
+                    s.relX?.let { put("relX", it.toDouble()) }
+                    s.relY?.let { put("relY", it.toDouble()) }
+                    put("submit", s.submit)
+                })
+            }
             arr.put(JSONObject().apply {
                 put("id", r.id)
                 put("title", r.title)
                 put("command", r.command)
                 put("description", r.description)
                 put("mode", r.mode.name)
+                put("steps", stepsArr)
             })
         }
         prefs.edit().putString("recipes_json", arr.toString()).apply()
@@ -165,12 +187,27 @@ class AuraStore(context: Context) {
             val arr = JSONArray(raw)
             (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
+                val stepsArr = o.optJSONArray("steps") ?: JSONArray()
+                val steps = (0 until stepsArr.length()).map { j ->
+                    val s = stepsArr.getJSONObject(j)
+                    RecordedStep(
+                        type = s.optString("type"),
+                        packageName = s.optString("packageName").takeIf { it.isNotBlank() },
+                        label = s.optString("label").takeIf { it.isNotBlank() },
+                        text = s.optString("text").takeIf { it.isNotBlank() },
+                        direction = s.optString("direction").takeIf { it.isNotBlank() },
+                        relX = if (s.has("relX")) s.optDouble("relX").toFloat() else null,
+                        relY = if (s.has("relY")) s.optDouble("relY").toFloat() else null,
+                        submit = s.optBoolean("submit", false)
+                    )
+                }
                 SkillRecipe(
                     id = o.optString("id"),
                     title = o.optString("title"),
                     command = o.optString("command"),
                     description = o.optString("description"),
-                    mode = runCatching { AgentMode.valueOf(o.optString("mode")) }.getOrDefault(AgentMode.ACT)
+                    mode = runCatching { AgentMode.valueOf(o.optString("mode")) }.getOrDefault(AgentMode.ACT),
+                    recordedSteps = steps
                 )
             }
         }.getOrDefault(emptyList())
