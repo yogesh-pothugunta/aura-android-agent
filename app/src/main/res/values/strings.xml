@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Aura</string>
+    <string name="accessibility_service_label">Aura AI Screen Assistant</string>
+    <string name="accessibility_service_description">
+        Allows Aura to read on-screen UI elements, draw glowing Guide Mode highlights,
+        and execute voice-commanded taps, typing, and scrolling safely across apps.
+        Banking, UPI, OTP, and password fields are automatically blocked by Privacy Shield.
+    </string>
+</resources>
