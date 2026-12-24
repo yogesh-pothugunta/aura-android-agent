@@ -17,9 +17,9 @@ import java.util.concurrent.TimeUnit
 class LlmClient {
 
     private val client = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -33,15 +33,23 @@ class LlmClient {
         val fKey = settings.fallbackApiKey.trim()
 
         if (gKey.isNotBlank()) {
-            val res = callGeminiRaw(
-                apiKey = gKey,
-                model = settings.geminiModel.trim().ifBlank { "gemini-2.5-flash" },
-                systemPrompt = "Reply with JSON: {\"ok\":true}",
-                userPrompt = "Ping",
-                screenshotBase64 = null
-            )
-            if (res.isSuccess) return@withContext Result.success("Gemini connected OK (${settings.geminiModel})")
-            if (fKey.isBlank()) return@withContext Result.failure(res.exceptionOrNull() ?: Exception("Gemini test failed"))
+            val candidates = listOf(
+                settings.geminiModel.trim().ifBlank { "gemini-3.5-flash-lite" },
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gemini-flash-latest"
+            ).distinct()
+            for (m in candidates) {
+                val res = callGeminiRaw(
+                    apiKey = gKey,
+                    model = m,
+                    systemPrompt = "Reply with JSON: {\"ok\":true}",
+                    userPrompt = "Ping",
+                    screenshotBase64 = null
+                )
+                if (res.isSuccess) return@withContext Result.success("Gemini connected OK ($m)")
+            }
+            if (fKey.isBlank()) return@withContext Result.failure(Exception("All Gemini models failed. Try gemini-3.5-flash-lite or check API key."))
         }
 
         if (fKey.isNotBlank()) {
@@ -77,11 +85,13 @@ class LlmClient {
         val fKey = settings.fallbackApiKey.trim()
         val errors = mutableListOf<String>()
 
-        // 1. Primary: Google Gemini Flash (with thinkingBudget=0 for ~5x faster response!)
+        // 1. Primary: Google Gemini Flash (auto-tries live fast models — never deprecated 2.0-flash!)
         if (gKey.isNotBlank()) {
             val modelCandidates = listOf(
-                settings.geminiModel.trim().ifBlank { "gemini-2.5-flash" },
-                "gemini-2.0-flash"
+                settings.geminiModel.trim().ifBlank { "gemini-3.5-flash-lite" },
+                "gemini-3.5-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gemini-flash-latest"
             ).distinct()
 
             for (model in modelCandidates) {
@@ -128,10 +138,9 @@ class LlmClient {
         return when {
             apiKey.startsWith("sk-or-") -> {
                 val url = if (customUrl.contains("openrouter", ignoreCase = true)) customUrl else "https://openrouter.ai/api/v1"
-                val model = if (customModel.contains("/") && !customModel.contains("llama-3.3-70b-versatile")) {
-                    customModel
-                } else {
-                    "meta-llama/llama-3.3-70b-instruct:free"
+                val model = when {
+                    customModel.isBlank() || customModel.contains("llama-3.3-70b-instruct:free") || customModel.contains("llama-3.3-70b-versatile") -> "openrouter/free"
+                    else -> customModel
                 }
                 url to model
             }
@@ -142,7 +151,7 @@ class LlmClient {
             }
             else -> {
                 val url = customUrl.ifBlank { "https://openrouter.ai/api/v1" }
-                val model = customModel.ifBlank { "meta-llama/llama-3.3-70b-instruct:free" }
+                val model = customModel.ifBlank { "openrouter/free" }
                 url to model
             }
         }
@@ -215,8 +224,8 @@ class LlmClient {
             put("temperature", 0.1)
             put("maxOutputTokens", 180)
             put("responseMimeType", "application/json")
-            // Disable slow chain-of-thought on 2.5-flash so actions fire in ~0.8s instead of ~6s!
-            if (model.contains("2.5")) {
+            // Disable slow chain-of-thought only on 2.5-flash / 3.5-flash so actions fire fast
+            if (model.contains("2.5") && !model.contains("lite")) {
                 put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
         }

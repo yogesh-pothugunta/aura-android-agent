@@ -30,12 +30,12 @@ class AuraStore(context: Context) {
         val modeStr = prefs.getString("default_mode", AgentMode.ACT.name) ?: AgentMode.ACT.name
         return AuraSettings(
             geminiApiKey = prefs.getString("gemini_api_key", "") ?: "",
-            geminiModel = prefs.getString("gemini_model", "gemini-2.5-flash") ?: "gemini-2.5-flash",
+            geminiModel = prefs.getString("gemini_model", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite",
             fallbackBaseUrl = prefs.getString("fallback_base_url", "https://openrouter.ai/api/v1")
                 ?: "https://openrouter.ai/api/v1",
             fallbackApiKey = prefs.getString("fallback_api_key", "") ?: "",
-            fallbackModel = prefs.getString("fallback_model", "meta-llama/llama-3.3-70b-instruct:free")
-                ?: "meta-llama/llama-3.3-70b-instruct:free",
+            fallbackModel = prefs.getString("fallback_model", "openrouter/free")
+                ?: "openrouter/free",
             defaultMode = runCatching { AgentMode.valueOf(modeStr) }.getOrDefault(AgentMode.ACT),
             languageTag = prefs.getString("language_tag", "en-IN") ?: "en-IN",
             privacyShieldEnabled = prefs.getBoolean("privacy_shield", true),

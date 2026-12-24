@@ -94,10 +94,10 @@ data class SkillRecipe(
 
 data class AuraSettings(
     val geminiApiKey: String = "",
-    val geminiModel: String = "gemini-2.5-flash",
+    val geminiModel: String = "gemini-3.5-flash-lite",
     val fallbackBaseUrl: String = "https://openrouter.ai/api/v1",
     val fallbackApiKey: String = "",
-    val fallbackModel: String = "meta-llama/llama-3.3-70b-instruct:free",
+    val fallbackModel: String = "openrouter/free",
     val defaultMode: AgentMode = AgentMode.ACT,
     val languageTag: String = "en-IN", // "en-IN" or "te-IN"
     val privacyShieldEnabled: Boolean = true,

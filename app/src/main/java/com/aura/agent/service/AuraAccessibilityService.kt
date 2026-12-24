@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
 import android.view.Display
@@ -314,6 +315,10 @@ class AuraAccessibilityService : AccessibilityService() {
         val q = packageOrName.lowercase().trim()
         if (q == "settings") {
             startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return true
+        }
+        if (q.contains("camera")) {
+            startActivity(Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             return true
         }
 
