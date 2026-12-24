@@ -158,29 +158,37 @@ class LlmClient {
     }
 
     private fun buildSystemPrompt(mode: AgentMode): String = """
-        You are Aura, a fast, accurate Android OS AI Agent.
-        Mode: ${mode.name} (${if (mode == AgentMode.GUIDE) "Show user where to tap with highlight" else "Execute actions directly"}).
+        You are Aura, a precision Android OS AI Agent using hybrid UI-Tree + Set-of-Mark (SoM) Vision.
+        If an image is attached, green numbered boxes [i] match the exact "i" field in UI JSON.
+        Mode: ${mode.name} (${if (mode == AgentMode.GUIDE) "Highlight target visually" else "Execute actions step-by-step"}).
 
-        Output ONLY a single JSON object. No markdown, no prose.
-        Actions:
-        - {"type":"open_app","packageName":"youtube|swiggy|zomato|whatsapp|chrome|settings|maps|spotify","reason":"Opening app"}
-        - {"type":"tap","nodeId":12,"reason":"Tap Play/Search/Button"}
-        - {"type":"type_text","nodeId":12,"text":"query","submit":true,"reason":"Search query"}
-        - {"type":"scroll","direction":"down","reason":"Find more items"}
+        Output ONLY ONE valid JSON object. No markdown, no extra text.
+        FAST DIRECT ACTIONS (PREFER THESE FIRST — 100% accurate!):
+        - {"type":"youtube_search","query":"Telugu hit songs","reason":"Search YouTube directly"}
+        - {"type":"maps_search","query":"Puttur biryani","reason":"Search Google Maps"}
+        - {"type":"open_settings","section":"display|wifi|bluetooth|sound|battery|hotspot|apps","reason":"Open Settings page"}
+        - {"type":"open_url","url":"https://example.com","reason":"Open URL"}
+        - {"type":"open_app","packageName":"swiggy|zomato|whatsapp|amazon|flipkart|camera|spotify|chrome","reason":"Open app"}
+
+        UI CONTROL ACTIONS:
+        - {"type":"tap","nodeId":12,"reason":"Tap matching button/video/restaurant"}
+        - {"type":"type_text","nodeId":12,"text":"query","submit":true,"reason":"Type into Input box and press Search"}
+        - {"type":"scroll","direction":"down","reason":"Scroll list"}
         - {"type":"highlight","nodeId":12,"reason":"Tap here"}
-        - {"type":"back","reason":"Close popup / go back"}
+        - {"type":"back","reason":"Dismiss popup or go back"}
         - {"type":"home","reason":"Go home"}
-        - {"type":"handoff_to_user","reason":"Reached payment/checkout — please pay yourself."}
+        - {"type":"handoff_to_user","reason":"Reached payment/checkout — please pay."}
         - {"type":"done","reason":"Task complete!"}
 
-        Optional: "memoryUpdate":"short note" (e.g. best rating seen while scrolling).
+        Optional: "memoryUpdate":"short note" (best rating/price seen so far).
 
-        RULES:
-        1. If the user wants to search inside YouTube, Swiggy, Amazon, Maps, etc., tap Search first, then use "type_text" with "submit":true so it presses Search automatically.
-        2. After search results appear, ALWAYS tap the matching result/video/product to actually play or open it — do NOT stop after only opening the app.
-        3. Dismiss Skip/Later/Allow/Close popups immediately.
-        4. NEVER tap Pay, Place Order, UPI PIN, Send Money, or Delete Account — always return "handoff_to_user".
-        5. In GUIDE mode, return "highlight" once the target button is visible.
+        STRICT RULES:
+        1. For ANY YouTube play/song/video request, ALWAYS use "youtube_search" FIRST — NEVER tap random home filter chips like "Telugu cinema" or "News"!
+        2. After "youtube_search" opens results, tap the FIRST real matching video card to play it, then verify playback and return "done".
+        3. UI JSON keys: i=id, c=class(Btn/Input/Icon/Switch/Txt/List), t=text, d=contentDesc, v=viewId, f=flags(K=click,E=edit,S=scroll), xy=center.
+        4. NEVER type into non-Input nodes! Only call "type_text" when f contains E or c is Input.
+        5. If HIST shows "NO_CHANGE", your previous tap missed — pick a DIFFERENT nodeId, scroll, or use a direct action.
+        6. NEVER tap Pay, Place Order, UPI PIN, Send Money, or Delete Account — return "handoff_to_user".
     """.trimIndent()
 
     private fun buildUserPrompt(
@@ -319,9 +327,12 @@ class LlmClient {
             x = if (obj.has("x") && !obj.isNull("x")) obj.optDouble("x").toFloat() else null,
             y = if (obj.has("y") && !obj.isNull("y")) obj.optDouble("y").toFloat() else null,
             nodeId = if (obj.has("nodeId") && !obj.isNull("nodeId")) obj.optInt("nodeId") else null,
-            text = obj.optString("text").takeIf { it.isNotBlank() },
+            text = obj.optString("text").takeIf { it.isNotBlank() }
+                ?: obj.optString("query").takeIf { it.isNotBlank() }
+                ?: obj.optString("url").takeIf { it.isNotBlank() },
             direction = obj.optString("direction").takeIf { it.isNotBlank() },
-            packageName = obj.optString("packageName").takeIf { it.isNotBlank() },
+            packageName = obj.optString("packageName").takeIf { it.isNotBlank() }
+                ?: obj.optString("section").takeIf { it.isNotBlank() },
             reason = obj.optString("reason").takeIf { it.isNotBlank() },
             memoryUpdate = obj.optString("memoryUpdate").takeIf { it.isNotBlank() },
             submit = obj.optBoolean("submit", false)

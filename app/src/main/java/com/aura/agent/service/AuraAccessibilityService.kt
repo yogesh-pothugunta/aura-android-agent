@@ -2,10 +2,16 @@ package com.aura.agent.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.SearchManager
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -144,10 +150,11 @@ class AuraAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Android 11+ Multimodal Vision: captures a lightweight compressed JPEG of the screen
-     * WITHOUT triggering a MediaProjection permission popup!
+     * Set-of-Mark (SoM) Vision Grounding (Android 11+):
+     * Takes a lightweight screenshot AND draws crisp numbered badges [i] over clickable UI nodes
+     * on the COPY sent to Gemini Vision — zero clutter on the user's screen, massively higher accuracy!
      */
-    suspend fun captureScreenshotBase64(): String? {
+    suspend fun captureSetOfMarkScreenshotBase64(nodes: List<UiNodeInfo>): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return suspendCancellableCoroutine { cont ->
             runCatching {
@@ -162,12 +169,49 @@ class AuraAccessibilityService : AccessibilityService() {
                                 val soft = hw?.copy(Bitmap.Config.ARGB_8888, false)
                                 hw?.recycle()
                                 if (soft == null) return@runCatching null
-                                val targetW = 540
-                                val targetH = ((soft.height.toFloat() / soft.width) * targetW).toInt().coerceAtLeast(100)
+
+                                val origW = soft.width.coerceAtLeast(1)
+                                val origH = soft.height.coerceAtLeast(1)
+                                val targetW = 640
+                                val targetH = ((origH.toFloat() / origW) * targetW).toInt().coerceAtLeast(120)
                                 val scaled = Bitmap.createScaledBitmap(soft, targetW, targetH, true)
                                 soft.recycle()
+
+                                val sx = targetW.toFloat() / origW
+                                val sy = targetH.toFloat() / origH
+
+                                // Draw Set-of-Mark numbered boxes on the screenshot copy sent to Vision LLM
+                                val canvas = Canvas(scaled)
+                                val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    style = Paint.Style.STROKE
+                                    strokeWidth = 2f
+                                    color = Color.parseColor("#FF10B981")
+                                }
+                                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = Color.parseColor("#DD040B09")
+                                }
+                                val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = Color.parseColor("#FFE8C67D")
+                                    textSize = 14f
+                                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                                }
+
+                                nodes.filter { it.isClickable || it.isEditable }.take(55).forEach { n ->
+                                    val l = n.bounds.left * sx
+                                    val t = n.bounds.top * sy
+                                    val r = n.bounds.right * sx
+                                    val b = n.bounds.bottom * sy
+                                    canvas.drawRect(l, t, r, b, boxPaint)
+                                    val tag = "${n.id}"
+                                    val tw = txtPaint.measureText(tag)
+                                    val tl = l.coerceIn(0f, (targetW - tw - 8f).coerceAtLeast(0f))
+                                    val tt = t.coerceIn(0f, (targetH - 18f).coerceAtLeast(0f))
+                                    canvas.drawRect(tl, tt, tl + tw + 6f, tt + 16f, bgPaint)
+                                    canvas.drawText(tag, tl + 3f, tt + 12f, txtPaint)
+                                }
+
                                 val out = ByteArrayOutputStream()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, 62, out)
+                                scaled.compress(Bitmap.CompressFormat.JPEG, 66, out)
                                 scaled.recycle()
                                 Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
                             }.getOrNull()
@@ -277,17 +321,75 @@ class AuraAccessibilityService : AccessibilityService() {
         val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         val target = focused ?: findFirstEditable(root, targetBounds) ?: return false
 
+        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val typed = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
 
-        // Automatically press Search / Enter (IME_ENTER) for YouTube, Swiggy, Amazon, etc.!
         if (submitSearch && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
         return typed
     }
+
+    /**
+     * Direct OS Intents — bypasses fragile UI guessing for YouTube search, Maps, Settings, URLs, and Dialer!
+     */
+    fun launchYouTubeSearch(query: String): Boolean = runCatching {
+        val q = query.trim()
+        val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
+            setPackage("com.google.android.youtube")
+            putExtra(SearchManager.QUERY, q)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        if (searchIntent.resolveActivity(packageManager) != null) {
+            startActivity(searchIntent)
+            true
+        } else {
+            val viewIntent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(q)}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(viewIntent)
+            true
+        }
+    }.getOrDefault(false)
+
+    fun launchSettingsSection(section: String): Boolean = runCatching {
+        val action = when (section.lowercase().trim()) {
+            "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display", "dark", "brightness" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound", "volume" -> Settings.ACTION_SOUND_SETTINGS
+            "battery" -> Settings.ACTION_BATTERY_SAVER_SETTINGS
+            "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+            "hotspot" -> "android.settings.TETHER_SETTINGS"
+            else -> Settings.ACTION_SETTINGS
+        }
+        startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
+
+    fun launchMapsSearch(query: String): Boolean = runCatching {
+        val uri = Uri.parse("geo:0,0?q=${Uri.encode(query.trim())}")
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            setPackage("com.google.android.apps.maps")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        startActivity(intent)
+        true
+    }.getOrDefault(false)
+
+    fun launchUrl(url: String): Boolean = runCatching {
+        val fixed = if (url.startsWith("http")) url else "https://$url"
+        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fixed)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        true
+    }.getOrDefault(false)
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?, targetBounds: Rect?): AccessibilityNodeInfo? {
         if (node == null) return null

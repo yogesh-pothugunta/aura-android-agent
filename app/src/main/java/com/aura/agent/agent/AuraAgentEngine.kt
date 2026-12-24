@@ -93,6 +93,7 @@ class AuraAgentEngine(
             var lastActionSig = ""
             var repeatCount = 0
             var recoveryHint: String? = null
+            var useVisionNext = false
             var scratchpad = ""
             var totalLatency = 0L
             var totalEstTokens = 0
@@ -103,6 +104,7 @@ class AuraAgentEngine(
                 while (step < settings.maxSteps) {
                     step++
                     val screen = service.captureScreen(settings.privacyShieldEnabled)
+                    val currentScreenSig = UiTreeParser.fingerprint(screen)
                     totalLatency += screen.parseTimeMs
                     totalEstTokens += screen.estimatedTokens
 
@@ -113,10 +115,20 @@ class AuraAgentEngine(
                         break
                     }
 
-                    // Multimodal Vision fallback ONLY when UI tree is sparse (images/video cards/banners)
-                    val screenshotB64 = if (screen.nodes.size < 10 && settings.geminiApiKey.isNotBlank()) {
-                        service.captureScreenshotBase64()
+                    // Set-of-Mark (SoM) Vision automatically activates on:
+                    // - sparse UI trees (<12 nodes)
+                    // - visual-heavy apps like YouTube/Swiggy/Zomato
+                    // - right after a missed/no-change tap!
+                    val isVisualApp = screen.packageName.contains("youtube", true) ||
+                        screen.packageName.contains("swiggy", true) ||
+                        screen.packageName.contains("zomato", true) ||
+                        screen.packageName.contains("instagram", true)
+                    val needSoM = (useVisionNext || screen.nodes.size < 12 || (step >= 2 && isVisualApp)) &&
+                        settings.geminiApiKey.isNotBlank()
+                    val screenshotB64 = if (needSoM) {
+                        service.captureSetOfMarkScreenshotBase64(screen.nodes)
                     } else null
+                    useVisionNext = false
 
                     _uiState.update {
                         it.copy(
@@ -197,6 +209,32 @@ class AuraAgentEngine(
                     val beforePkg = service.getCurrentPackageName()
 
                     when (action.type) {
+                        "youtube_search" -> {
+                            val q = action.text.orEmpty()
+                            service.updateOverlayStatus("YouTube: $q", OrbVisualState.ACTING, activeMode, step)
+                            service.launchYouTubeSearch(q)
+                            recordedSteps.add(RecordedStep(type = "open_app", packageName = "youtube"))
+                            useVisionNext = true
+                            delay(1800)
+                        }
+                        "maps_search" -> {
+                            val q = action.text.orEmpty()
+                            service.updateOverlayStatus("Maps: $q", OrbVisualState.ACTING, activeMode, step)
+                            service.launchMapsSearch(q)
+                            delay(1500)
+                        }
+                        "open_settings" -> {
+                            val sec = action.packageName.orEmpty()
+                            service.updateOverlayStatus("Settings: $sec", OrbVisualState.ACTING, activeMode, step)
+                            service.launchSettingsSection(sec)
+                            delay(1100)
+                        }
+                        "open_url" -> {
+                            val url = action.text.orEmpty()
+                            service.updateOverlayStatus("Opening link…", OrbVisualState.ACTING, activeMode, step)
+                            service.launchUrl(url)
+                            delay(1400)
+                        }
                         "open_app" -> {
                             val app = action.packageName ?: ""
                             _uiState.update { it.copy(orbState = OrbVisualState.ACTING, statusMessage = "Opening $app…") }
@@ -269,6 +307,19 @@ class AuraAgentEngine(
                             break
                         }
                         else -> delay(450)
+                    }
+
+                    // Action Verification (Screen-Diff Feedback): tell the LLM whether the UI actually changed!
+                    val afterScreen = service.captureScreen(settings.privacyShieldEnabled)
+                    val afterSig = UiTreeParser.fingerprint(afterScreen)
+                    if (action.type == "tap" || action.type == "scroll") {
+                        if (afterSig == currentScreenSig) {
+                            recoveryHint = "RESULT: NO_CHANGE — previous ${action.type}($desc) did NOT change the screen. Pick a different nodeId, scroll, or use a direct intent."
+                            useVisionNext = true
+                            updateTimeline("⚠ No change after ${action.type} — retrying with Vision")
+                        } else if (history.isNotEmpty()) {
+                            history[history.lastIndex] = history.last() + " -> SCREEN_CHANGED"
+                        }
                     }
                 }
             } finally {
